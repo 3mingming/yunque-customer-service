@@ -20,7 +20,7 @@ __pycache__/
 notebook*.ipynb
 script*.py
 template.py
-tool.py
+
 lianxi.txt
 *.png
 langchain test.ipynb
