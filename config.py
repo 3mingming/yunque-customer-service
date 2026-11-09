@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     chunk_overlap:int=50
     retrieve_k:int=4
     retrieve_score_threshold:float=0.45
+    session_secret:str
     budget_seconds:float=20
     @property
     def embed_key(self)->str:
