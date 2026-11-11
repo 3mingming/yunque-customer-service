@@ -34,3 +34,9 @@ RAG检索.ipynb
 重点。误删。线性回归的实现ipynb
 Windows.py
 my_models/hook钩子函数.ipynb
+# 派生物：可由 data_path + embedding 重建，不进仓库
+.chroma*/
+chroma.db/
+
+# 虚拟环境（.venv* 覆盖 .venv / .venv_clean / .venv_m7test）
+.venv*/
