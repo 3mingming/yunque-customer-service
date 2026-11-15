@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     embedding_base_url:str
     data_path:str="测试资料_clean.txt"
     persist_dir:str='.chroma_m3'
+    eval_path:str='评测集_v2_2026-10-20.md'
     chunk_size:int=300
     chunk_overlap:int=50
     retrieve_k:int=4
