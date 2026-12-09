@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI,HTTPException
 from pydantic import BaseModel,Field
 from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.concurrency import run_in_threadpool
 from agent import ask_agent,get_agent
 from retriever import ensure_index
 from uuid import uuid4
@@ -52,5 +53,5 @@ async def chat_endpoint(request:ChatRequest)->ChatResponse:
         ticket=request.ticket
     else:
         tid,ticket=issue_ticket()
-    r=ask_agent(request.question,tid)
+    r=await run_in_threadpool(ask_agent,request.question,tid)
     return ChatResponse(answer=r.answer,reason=r.reason,ticket=ticket)
