@@ -5,6 +5,7 @@ from langchain.agents import create_agent
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
 import time
+from concurrent.futures import ThreadPoolExecutor,TimeoutError as FutureTimeout
 from llm import get_llm
 from tools import search_knowledge_base,EmptyResultError
 from dataclasses import dataclass
@@ -36,60 +37,71 @@ class AgentResult:
 def _count_steps(messages:list):
     return sum(1 for m in messages if isinstance(m,AIMessage))
 
-def ask_agent(question:str,thread_id:str,budget_seconds=None)->AgentResult:
-    if budget_seconds is None:
-        budget_seconds=get_settings().budget_seconds
-
-    start=time.perf_counter()
+_EXECUTOR=ThreadPoolExecutor(max_workers=4,thread_name_prefix='ask-agent')
+def _invoke(question:str,thread_id:str):
+    return get_agent().invoke({'messages':[HumanMessage(content=question)]},
+                              config={"configurable":{'thread_id':thread_id},'recursion_limit':10})
+def _msgs(thread_id:str):
     try:
-        result=get_agent().invoke({'messages':[HumanMessage(content=question)]},
-                            config={'configurable':{'thread_id':thread_id},'recursion_limit':10})
-    except GraphRecursionError :
-        state=get_agent().get_state({'configurable':{'thread_id':thread_id}})
-        msgs=state.values.get('messages',[] )if state else []
-        elapsed=time.perf_counter()-start
-        logger.warning("recursion|thread_id=%s,elapsed=%.2fs,steps=%d",thread_id,elapsed,_count_steps(msgs))
-        return AgentResult(answer='抱歉，目标问题范围过大，未及时搜索完相关资料，请及时拆分问题',
-                           reason='recursion',
-                           elapsed=elapsed,
-                           steps=_count_steps(msgs))
-    except EmptyResultError:
-        state = get_agent().get_state({'configurable': {'thread_id': thread_id}})
-        msgs = state.values.get('messages', []) if state else []
-        elapsed=time.perf_counter()-start
-        logger.info("empty|thread_id=%s,elapsed=%.2fs,steps=%d",thread_id,elapsed,_count_steps(msgs))
-        return AgentResult(answer='知识库中未检索到相关内容，无法回答该问题（我只依据检索到的制度、流程等片段作答）',
-                           reason='empty',
-                           elapsed=elapsed,
-                           steps=_count_steps(msgs))
-
+        state=get_agent().get_state(config={"configurable":{'thread_id':thread_id}})
+        return state.values.get('messages',[]) if state else []
     except Exception as e:
-        state = get_agent().get_state({'configurable': {'thread_id': thread_id}})
-        msgs = state.values.get('messages', []) if state else []
-        elapsed=time.perf_counter()-start
-        logger.error("error|thread_id=%s,type=%s,elapsed=%.2fs",thread_id,type(e).__name__,elapsed)
-        return AgentResult(answer='抱歉系统出现故障，请稍后再试',
-                           reason='error',
-                           elapsed=elapsed,
-                           steps=_count_steps(msgs))
-    elapsed=time.perf_counter()-start
-    if elapsed>budget_seconds:
-        logger.warning("timeout|thread_id=%s,elapsed=%.2fs,budget=%.1fs",thread_id,elapsed,budget_seconds)
-        return AgentResult(answer='抱歉查询超时，请拆分问题之后重试',
-                           reason='timeout',
-                           elapsed=elapsed,
-                           steps=_count_steps(result['messages']))
+        logger.warning('state_unreadable|thread_id=%s,type=%s',thread_id,type(e).__name__)
+        return []
+def _timeout(thread_id:str,elapsed:float,budget_seconds:float,msgs:list):
+    logger.warning("timeout|thread_id=%s,elapsed=%.2fs,budget=%.1fs",thread_id,elapsed,budget_seconds)
+    return AgentResult(answer='抱歉查询超时，请拆分问题之后重试',reason='timeout',elapsed=elapsed,steps=_count_steps(msgs))
+def ask_agent(question: str, thread_id: str, budget_seconds=None) -> AgentResult:
+    if budget_seconds is None:
+        budget_seconds = get_settings().budget_seconds
 
-    content=result['messages'][-1].content
-    steps=_count_steps(result["messages"])
-    if not isinstance(content,str) or not content.strip():
-        logger.info("noanswer|thread_id=%s,elapsed=%.2fs,steps=%d",thread_id,elapsed,steps)
-        return AgentResult(answer='未能生成答案，请稍后再试',
-                           reason='noanswer',
-                           elapsed=elapsed,
-                           steps=steps)
-    logger.info("normal|thread_id=%s,elapsed=%.2fs,steps=%d",thread_id,elapsed,steps)
-    return AgentResult(answer=content,
-                           reason='normal',
-                           elapsed=elapsed,
-                           steps=steps)
+    start = time.perf_counter()
+    future = _EXECUTOR.submit(_invoke, question, thread_id)
+    try:
+        result = future.result(timeout=budget_seconds)      # 真墙钟；到点抛，但不杀线程
+    except FutureTimeout:
+        elapsed = time.perf_counter() - start
+        return _timeout(thread_id, elapsed, budget_seconds, _msgs(thread_id))
+    except GraphRecursionError:
+        elapsed = time.perf_counter() - start
+        msgs = _msgs(thread_id)
+        if elapsed > budget_seconds:
+            return _timeout(thread_id, elapsed, budget_seconds, msgs)
+        logger.warning("recursion|thread_id=%s,elapsed=%.2fs,steps=%d",
+                       thread_id, elapsed, _count_steps(msgs))
+        return AgentResult(answer="抱歉，目标问题范围过大，未及时搜索完相关资料，请及时拆分问题",
+                           reason="recursion", elapsed=elapsed, steps=_count_steps(msgs))
+    except EmptyResultError:
+        elapsed = time.perf_counter() - start
+        msgs = _msgs(thread_id)
+        if elapsed > budget_seconds:
+            return _timeout(thread_id, elapsed, budget_seconds, msgs)
+        logger.info("empty|thread_id=%s,elapsed=%.2fs,steps=%d",
+                    thread_id, elapsed, _count_steps(msgs))
+        return AgentResult(answer="知识库中未检索到相关内容，无法回答该问题"
+                                  "（我只依据检索到的制度、流程等片段作答）",
+                           reason="empty", elapsed=elapsed, steps=_count_steps(msgs))
+    except Exception as e:
+        elapsed = time.perf_counter() - start
+        msgs = _msgs(thread_id)
+        if elapsed > budget_seconds:
+            return _timeout(thread_id, elapsed, budget_seconds, msgs)
+        logger.error("error|thread_id=%s,type=%s,elapsed=%.2fs",
+                     thread_id, type(e).__name__, elapsed)
+        return AgentResult(answer="抱歉系统出现故障，请稍后再试",
+                           reason="error", elapsed=elapsed, steps=_count_steps(msgs))
+
+    elapsed = time.perf_counter() - start
+    messages = result.get("messages") or []
+    if elapsed > budget_seconds:                            # 与旧口径一致：压线算超时
+        return _timeout(thread_id, elapsed, budget_seconds, messages)
+
+    steps = _count_steps(messages)
+    content = messages[-1].content if messages else None
+    if not isinstance(content, str) or not content.strip():
+        logger.info("noanswer|thread_id=%s,elapsed=%.2fs,steps=%d", thread_id, elapsed, steps)
+        return AgentResult(answer="未能生成答案，请稍后再试",
+                           reason="noanswer", elapsed=elapsed, steps=steps)
+    logger.info("normal|thread_id=%s,elapsed=%.2fs,steps=%d", thread_id, elapsed, steps)
+    return AgentResult(answer=content, reason="normal", elapsed=elapsed, steps=steps)
+
